@@ -1,0 +1,13 @@
+{
+  "name": "adeu-sidecar",
+  "version": "1.0.0",
+  "description": "HTTP sidecar for @adeu/core DOCX extraction and redlining",
+  "main": "server.mjs",
+  "scripts": {
+    "start": "node server.mjs"
+  },
+  "license": "ISC",
+  "dependencies": {
+    "@adeu/core": "^4.2.2"
+  }
+}
