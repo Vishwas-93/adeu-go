@@ -2,23 +2,9 @@
 
 Zero-dependency Go SDK and Node.js sidecar wrapper for [`@adeu/core`](https://www.npmjs.com/package/@adeu/core) DOCX extraction, surgical redlining, and clause editing.
 
-## Start the Sidecar
+## Quick Start (Embedded Local Sidecar)
 
-```bash
-cd sidecar
-npm install
-node server.mjs
-```
-
-Or with Docker:
-
-```bash
-cd sidecar
-docker build -t adeu-sidecar .
-docker run -p 8099:8099 adeu-sidecar
-```
-
-## Go Usage
+Requires `node` (Node.js 20+) in `PATH`. No `npm install` or separate server needed:
 
 ```go
 package main
@@ -31,8 +17,12 @@ import (
 )
 
 func main() {
-	client := adeu.New("http://127.0.0.1:8099")
 	ctx := context.Background()
+	client, closeFn, err := adeu.StartLocal(ctx)
+	if err != nil {
+		panic(err)
+	}
+	defer closeFn()
 
 	docxBytes, _ := os.ReadFile("contract.docx")
 	md, _ := client.Extract(ctx, docxBytes)
@@ -54,6 +44,16 @@ func main() {
 	_ = os.WriteFile("contract-updated.docx", res.DocxBytes, 0o644)
 }
 ```
+
+## External Sidecar Mode (Kubernetes / Docker)
+
+```bash
+cd sidecar
+docker build -t adeu-sidecar .
+docker run -p 8099:8099 adeu-sidecar
+```
+
+Then connect with `adeu.New("http://127.0.0.1:8099")`.
 
 ## Test
 

@@ -72,12 +72,19 @@ func buildSampleDocx(t *testing.T) []byte {
 }
 
 func TestAdeuSidecarEndToEnd(t *testing.T) {
-	baseURL := os.Getenv("ADEU_URL")
-	if baseURL == "" {
-		baseURL = "http://127.0.0.1:8099"
-	}
-	client := New(baseURL)
 	ctx := context.Background()
+	var client *Client
+	if baseURL := os.Getenv("ADEU_URL"); baseURL != "" {
+		client = New(baseURL)
+	} else {
+		var closeFn func() error
+		var err error
+		client, closeFn, err = StartLocal(ctx)
+		if err != nil {
+			t.Fatalf("StartLocal failed: %v", err)
+		}
+		defer closeFn()
+	}
 
 	engine, err := client.Health(ctx)
 	if err != nil {
