@@ -5,12 +5,24 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"strings"
 	"time"
 )
+
+const (
+	defaultHTTPTimeout      = 60 * time.Second
+	maxHealthResponseBytes  = 1 << 20   // 1 MiB
+	maxPayloadResponseBytes = 100 << 20 // 100 MiB
+	maxErrorSnippetBytes    = 1024
+)
+
+var defaultHTTPClient = &http.Client{
+	Timeout: defaultHTTPTimeout,
+}
 
 // Client talks to the Adeu HTTP sidecar (/health, /extract, /apply).
 type Client struct {
@@ -21,9 +33,9 @@ type Client struct {
 // New creates a new Adeu sidecar client.
 func New(baseURL string) *Client {
 	return &Client{
-		BaseURL: strings.TrimRight(baseURL, "/"),
+		BaseURL: strings.TrimRight(strings.TrimSpace(baseURL), "/"),
 		HTTPClient: &http.Client{
-			Timeout: 60 * time.Second,
+			Timeout: defaultHTTPTimeout,
 		},
 	}
 }
@@ -67,65 +79,139 @@ type ApplyResult struct {
 	Skipped   []string
 }
 
+func safeContext(ctx context.Context) context.Context {
+	if ctx == nil {
+		return context.Background()
+	}
+	return ctx
+}
+
+func (c *Client) prepare(path string) (*http.Client, string, error) {
+	if c == nil {
+		return nil, "", errors.New("adeu: client is nil")
+	}
+	base := strings.TrimRight(strings.TrimSpace(c.BaseURL), "/")
+	if base == "" {
+		return nil, "", errors.New("adeu: base URL is empty")
+	}
+	hc := c.HTTPClient
+	if hc == nil {
+		hc = defaultHTTPClient
+	}
+	return hc, base + path, nil
+}
+
+func readBodyLimited(r io.Reader, limit int64) ([]byte, error) {
+	if r == nil {
+		return nil, nil
+	}
+	data, err := io.ReadAll(io.LimitReader(r, limit+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(data)) > limit {
+		return nil, fmt.Errorf("adeu: response body exceeds limit of %d bytes", limit)
+	}
+	return data, nil
+}
+
+func errorSnippet(b []byte) string {
+	if len(b) <= maxErrorSnippetBytes {
+		return string(b)
+	}
+	return string(b[:maxErrorSnippetBytes]) + "...(truncated)"
+}
+
+func doRequest(hc *http.Client, req *http.Request, maxRespBytes int64) (int, []byte, error) {
+	resp, err := hc.Do(req)
+	if err != nil {
+		return 0, nil, err
+	}
+	if resp == nil {
+		return 0, nil, errors.New("adeu: nil HTTP response")
+	}
+	if resp.Body != nil {
+		defer resp.Body.Close()
+	}
+	body, err := readBodyLimited(resp.Body, maxRespBytes)
+	if err != nil {
+		return resp.StatusCode, nil, err
+	}
+	return resp.StatusCode, body, nil
+}
+
 // Health checks that the sidecar is reachable and returns the engine identifier.
 func (c *Client) Health(ctx context.Context) (string, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.BaseURL+"/health", nil)
+	hc, endpoint, err := c.prepare("/health")
 	if err != nil {
 		return "", err
 	}
-	resp, err := c.HTTPClient.Do(req)
+	req, err := http.NewRequestWithContext(safeContext(ctx), http.MethodGet, endpoint, nil)
 	if err != nil {
 		return "", err
 	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		b, _ := io.ReadAll(resp.Body)
-		return "", fmt.Errorf("adeu health status %d: %s", resp.StatusCode, string(b))
+	status, body, err := doRequest(hc, req, maxHealthResponseBytes)
+	if err != nil {
+		return "", err
+	}
+	if status != http.StatusOK {
+		return "", fmt.Errorf("adeu health status %d: %s", status, errorSnippet(body))
 	}
 	var out struct {
 		Status string `json:"status"`
 		Engine string `json:"engine"`
 	}
-	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
-		return "", err
+	if err := json.Unmarshal(body, &out); err != nil {
+		return "", fmt.Errorf("adeu health decode: %w", err)
 	}
 	return out.Engine, nil
 }
 
 // Extract converts a DOCX byte slice into Adeu's Markdown representation.
 func (c *Client) Extract(ctx context.Context, docxBytes []byte) (string, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.BaseURL+"/extract", bytes.NewReader(docxBytes))
+	hc, endpoint, err := c.prepare("/extract")
+	if err != nil {
+		return "", err
+	}
+	if len(docxBytes) == 0 {
+		return "", errors.New("adeu: docxBytes is empty")
+	}
+	req, err := http.NewRequestWithContext(safeContext(ctx), http.MethodPost, endpoint, bytes.NewReader(docxBytes))
 	if err != nil {
 		return "", err
 	}
 	req.Header.Set("Content-Type", "application/octet-stream")
 
-	resp, err := c.HTTPClient.Do(req)
+	status, body, err := doRequest(hc, req, maxPayloadResponseBytes)
 	if err != nil {
 		return "", err
 	}
-	defer resp.Body.Close()
-
-	body, err := io.ReadAll(resp.Body)
-	if err != nil {
-		return "", err
-	}
-	if resp.StatusCode != http.StatusOK {
-		return "", fmt.Errorf("adeu extract status %d: %s", resp.StatusCode, string(body))
+	if status != http.StatusOK {
+		return "", fmt.Errorf("adeu extract status %d: %s", status, errorSnippet(body))
 	}
 	var out struct {
 		Markdown string `json:"markdown"`
 	}
 	if err := json.Unmarshal(body, &out); err != nil {
-		return "", err
+		return "", fmt.Errorf("adeu extract decode: %w", err)
 	}
 	return out.Markdown, nil
 }
 
 // Apply applies a batch of Adeu changes to docxBytes and returns the modified DOCX.
 func (c *Client) Apply(ctx context.Context, docxBytes []byte, changes []Change, opts ApplyOptions) (*ApplyResult, error) {
+	hc, endpoint, err := c.prepare("/apply")
+	if err != nil {
+		return nil, err
+	}
+	if len(docxBytes) == 0 {
+		return nil, errors.New("adeu: docxBytes is empty")
+	}
+	if changes == nil {
+		changes = []Change{}
+	}
 	author := opts.Author
-	if author == "" {
+	if strings.TrimSpace(author) == "" {
 		author = "Adeu AI"
 	}
 	payload := struct {
@@ -146,24 +232,18 @@ func (c *Client) Apply(ctx context.Context, docxBytes []byte, changes []Change, 
 	if err != nil {
 		return nil, err
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.BaseURL+"/apply", bytes.NewReader(reqBody))
+	req, err := http.NewRequestWithContext(safeContext(ctx), http.MethodPost, endpoint, bytes.NewReader(reqBody))
 	if err != nil {
 		return nil, err
 	}
 	req.Header.Set("Content-Type", "application/json")
 
-	resp, err := c.HTTPClient.Do(req)
+	status, body, err := doRequest(hc, req, maxPayloadResponseBytes)
 	if err != nil {
 		return nil, err
 	}
-	defer resp.Body.Close()
-
-	body, err := io.ReadAll(resp.Body)
-	if err != nil {
-		return nil, err
-	}
-	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("adeu apply status %d: %s", resp.StatusCode, string(body))
+	if status != http.StatusOK {
+		return nil, fmt.Errorf("adeu apply status %d: %s", status, errorSnippet(body))
 	}
 
 	var out struct {
@@ -172,7 +252,10 @@ func (c *Client) Apply(ctx context.Context, docxBytes []byte, changes []Change, 
 		Skipped    []string `json:"skipped"`
 	}
 	if err := json.Unmarshal(body, &out); err != nil {
-		return nil, err
+		return nil, fmt.Errorf("adeu apply decode: %w", err)
+	}
+	if out.DocxBase64 == "" {
+		return nil, errors.New("adeu: empty docx_base64 in response")
 	}
 	outBytes, err := base64.StdEncoding.DecodeString(out.DocxBase64)
 	if err != nil {

@@ -17567,7 +17567,6 @@ var ORDERS = [
   ["w:pPr", new Map(P_PR_ORDER.map((t, i2) => [t, i2]))],
   ["w:rPr", new Map(R_PR_ORDER.map((t, i2) => [t, i2]))]
 ];
-var _RE_NONPRINTABLE = new RegExp("\\p{C}|\\p{Z}", "u");
 function identifyEngine() {
   return "adeu-core-node";
 }
@@ -17575,34 +17574,85 @@ function identifyEngine() {
 // server.mjs
 var PORT = Number(process.env.PORT || 8099);
 var MAX_BODY_BYTES = Number(process.env.MAX_BODY_BYTES || 50 * 1024 * 1024);
+process.on("unhandledRejection", (reason) => {
+  console.error("[adeu-sidecar] unhandledRejection:", reason);
+});
+process.on("uncaughtException", (err2) => {
+  console.error("[adeu-sidecar] uncaughtException:", err2);
+});
 function readBody(req) {
   return new Promise((resolve, reject) => {
     const chunks = [];
     let total = 0;
+    let settled = false;
+    const done = (fn, val2) => {
+      if (settled) return;
+      settled = true;
+      fn(val2);
+    };
     req.on("data", (chunk) => {
+      if (settled) return;
       total += chunk.length;
       if (total > MAX_BODY_BYTES) {
-        reject(Object.assign(new Error("request body too large"), { status: 413 }));
-        req.destroy();
+        done(reject, Object.assign(new Error("request body too large"), { status: 413 }));
         return;
       }
       chunks.push(chunk);
     });
-    req.on("end", () => resolve(Buffer.concat(chunks)));
-    req.on("error", reject);
+    req.on("end", () => done(resolve, Buffer.concat(chunks)));
+    req.on(
+      "aborted",
+      () => done(reject, Object.assign(new Error("request aborted"), { status: 400 }))
+    );
+    req.on("error", (err2) => done(reject, err2));
+    req.on("close", () => {
+      if (!req.complete) {
+        done(reject, Object.assign(new Error("request closed prematurely"), { status: 400 }));
+      }
+    });
   });
+}
+function safeStringify(payload) {
+  try {
+    return JSON.stringify(payload);
+  } catch (err2) {
+    return JSON.stringify({
+      error: "failed to serialize response",
+      detail: err2?.message || String(err2)
+    });
+  }
 }
 function sendJSON(res, status, payload) {
-  const body = JSON.stringify(payload);
-  res.writeHead(status, {
-    "Content-Type": "application/json",
-    "Content-Length": Buffer.byteLength(body)
-  });
-  res.end(body);
+  if (!res || res.writableEnded || res.destroyed) {
+    return;
+  }
+  const body = safeStringify(payload);
+  try {
+    if (!res.headersSent) {
+      res.writeHead(status, {
+        "Content-Type": "application/json",
+        "Content-Length": Buffer.byteLength(body)
+      });
+    }
+    res.end(body);
+  } catch (err2) {
+    console.error("[adeu-sidecar] sendJSON error:", err2);
+  }
 }
 var server = http.createServer(async (req, res) => {
+  req.on("error", (err2) => {
+    console.error("[adeu-sidecar] request error:", err2);
+  });
+  res.on("error", (err2) => {
+    console.error("[adeu-sidecar] response error:", err2);
+  });
   try {
-    const url = new URL(req.url, `http://${req.headers.host || "localhost"}`);
+    let url;
+    try {
+      url = new URL(req.url || "/", `http://${req.headers.host || "localhost"}`);
+    } catch {
+      return sendJSON(res, 400, { error: "invalid request URL" });
+    }
     if (req.method === "GET" && url.pathname === "/health") {
       return sendJSON(res, 200, { status: "ok", engine: identifyEngine() });
     }
@@ -17630,20 +17680,30 @@ var server = http.createServer(async (req, res) => {
       } catch {
         return sendJSON(res, 400, { error: "invalid JSON body" });
       }
-      const {
-        docx_base64,
-        changes = [],
-        author = "Adeu AI",
-        accept_all = false,
-        partial = true
-      } = payload;
-      if (!docx_base64) {
+      if (!payload || typeof payload !== "object" || Array.isArray(payload)) {
+        return sendJSON(res, 400, { error: "request body must be a JSON object" });
+      }
+      const docx_base64 = payload.docx_base64;
+      const changes = payload.changes == null ? [] : payload.changes;
+      const author = typeof payload.author === "string" && payload.author.trim() !== "" ? payload.author : "Adeu AI";
+      const accept_all = Boolean(payload.accept_all);
+      const partial = payload.partial === void 0 ? true : Boolean(payload.partial);
+      if (typeof docx_base64 !== "string" || docx_base64.length === 0) {
         return sendJSON(res, 400, { error: "docx_base64 is required" });
       }
       if (!Array.isArray(changes)) {
         return sendJSON(res, 400, { error: "changes must be an array" });
       }
+      for (let i2 = 0; i2 < changes.length; i2++) {
+        const ch = changes[i2];
+        if (!ch || typeof ch !== "object" || Array.isArray(ch)) {
+          return sendJSON(res, 400, { error: `changes[${i2}] must be an object` });
+        }
+      }
       const docxBuf = Buffer.from(docx_base64, "base64");
+      if (!docxBuf.length) {
+        return sendJSON(res, 400, { error: "docx_base64 decoded to empty buffer" });
+      }
       const doc = await DocumentObject.load(docxBuf);
       const engine = new RedlineEngine(doc, author);
       let report;
@@ -17671,11 +17731,31 @@ var server = http.createServer(async (req, res) => {
     }
     return sendJSON(res, 404, { error: "not found" });
   } catch (err2) {
-    const status = err2?.status || 500;
+    const status = Number.isInteger(err2?.status) && err2.status >= 400 && err2.status < 600 ? err2.status : 500;
     console.error("[adeu-sidecar] error:", err2);
     return sendJSON(res, status, { error: err2?.message || "internal error" });
   }
 });
+server.requestTimeout = 12e4;
+server.headersTimeout = 3e4;
+server.keepAliveTimeout = 65e3;
+server.on("clientError", (_err, socket) => {
+  if (socket && socket.writable) {
+    socket.end("HTTP/1.1 400 Bad Request\r\n\r\n");
+  } else if (socket) {
+    socket.destroy();
+  }
+});
+server.on("error", (err2) => {
+  console.error("[adeu-sidecar] server error:", err2);
+  process.exit(1);
+});
+for (const sig of ["SIGTERM", "SIGINT"]) {
+  process.on(sig, () => {
+    server.close(() => process.exit(0));
+    setTimeout(() => process.exit(0), 3e3).unref();
+  });
+}
 server.listen(PORT, "127.0.0.1", () => {
   console.log(`[adeu-sidecar] listening on http://127.0.0.1:${PORT} (${identifyEngine()})`);
 });
